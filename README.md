@@ -1,12 +1,44 @@
 # fast-anything-blood
 
-A [Blood](https://github.com/anomalyco/blood)-native agent skill and interleaved benchmarking harness inspired by [`EL4CTEO/fast-anything`](https://github.com/EL4CTEO/fast-anything) — targeting **Blood `0.0.26`**.
+A [Blood](https://github.com/anomalyco/blood)-native CLI (`fab`), agent skill, and interleaved benchmarking harness inspired by [`EL4CTEO/fast-anything`](https://github.com/EL4CTEO/fast-anything) — targeting **Blood `0.0.26`**.
 
 > Don't rewrite the whole app in Blood. Profile first, optimize or port the slow 5% in an isolated trial, prove behavioral parity and real speedup, and wire a reversible fallback.
 
 > **Pre-alpha notice:** Blood is early pre-alpha software with no backward-compatibility guarantees before 1.0. Upstream warns that its cryptography and TLS are unaudited and should not be used in production.
 
 ## What's Included
+
+## Pure-Blood CLI (`fab`)
+
+Zero-FFI workspace (`pkg/fab` + `apps/fab`, `blood-lint.json` clean, release binary `~654 KiB` on Linux x86-64).
+
+### Build, Test & Lint
+
+```sh
+blood test
+blood check
+blood lint
+blood build apps/fab -o out/fab
+```
+
+### Subcommands
+
+```sh
+fab inspect [DIR] [--json]
+fab port NAME [--mode cdylib|wasm32] [--dir DIR] [--force]
+fab bench --base CMD --cand CMD [--runs N] [--warmup N] [--min-gain PCT] [--max-slowdown PCT] [--max-time-ms MS] [--timeout-ms MS] [--no-checksum] [--json]
+fab verify NAME --base CMD --cand CMD [BENCH OPTIONS] [--no-fallback-check]
+fab --help | --version
+```
+
+- **`inspect`** detects project type (Blood, Python, JS/TS, Go, Ruby, PHP) and recommends Mode A (`blood profile` / `blood bench`) or Mode B (`fab port`).
+- **`port`** scaffolds an isolated pure-compute Blood `0.0.26` package (`native/blood_<name>/{package.blood,lib.blood,build.sh}`) plus `.fast/ports/<name>/TASK.md`. Refuses to overwrite existing files without `--force`.
+- **`bench`** runs balanced `AB`/`BA` interleaved pairs via `std.sys.shell_command` + `std.sys.run_bytes`, times with `std.perf.now_ns()`, verifies raw stdout byte parity via BLAKE3 (`std.hash.blake3`), enforces every-run `--max-time-ms` caps, and computes a deterministic paired bootstrap 95% confidence interval (`std.rand.seeded`).
+- **`verify`** runs `bench`, checks staged `package.blood` / `TASK.md`, and re-runs the candidate with `FAST_BLOOD_DISABLE=1 FAST_ANYTHING_DISABLE=1` to confirm fallback parity.
+
+Exit codes: `0` (`verified` / ok), `1` (usage / spawn / I/O error), `2` (`inconclusive` or `rejected`), `3` (`mismatch` on exit code, stdout digest, or fallback).
+
+> **Note:** Blood's `std.sys.BytesOutput` does not currently expose child `ru_maxrss`, so `fab bench --json` emits `"peak_rss_mib": null`. Use [`scripts/interleave_bench.py`](skills/fast-anything-blood/scripts/interleave_bench.py) whenever you need per-process peak RSS caps (`--max-memory-mib`).
 
 ## Skill Files & References
 

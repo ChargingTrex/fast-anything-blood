@@ -1,0 +1,42 @@
+/// Tests for `fab_cli` argument parsing and `MemFs` `inspect`/`port` flows.
+namespace fab_cli
+
+test "parse_args handles help, version, inspect, port, bench" {
+    let h = parse_args(["--help"])?
+    assert h.cmd == .Help
+    let v = parse_args(["--version"])?
+    assert v.cmd == .Version
+    let insp = parse_args(["inspect", "mydir", "--json"])?
+    assert insp.cmd == .Inspect && insp.dir == "mydir" && insp.json
+    let p = parse_args(["port", "hash_fast", "--mode", "wasm32", "--dir", "work"])?
+    assert p.cmd == .Port && p.port_name == "hash_fast" && p.target_mode == "wasm32" && p.dir == "work"
+    let b = parse_args(["bench", "--base", "echo 1", "--cand", "echo 1", "--runs", "6", "--min-gain", "5", "--max-time-ms", "20", "--json"])?
+    assert b.cmd == .Bench && b.runs == 6 && b.min_gain_pct == 5.0 && b.json
+    assert b.max_time_ms is .Some(m) && m == 20.0
+}
+
+test "parse_args rejects odd runs and invalid port name" {
+    let odd: Result<Args, CliError> = try { parse_args(["bench", "--base", "true", "--cand", "true", "--runs", "5"])? }
+    assert odd.is_err()
+    let bad_name: Result<Args, CliError> = try { parse_args(["port", "Bad-Name"])? }
+    assert bad_name.is_err()
+}
+
+test "port and inspect work cleanly in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("proj")?
+        std.sys.Fs.write("proj/pyproject.toml", std.bytes.of_str("[project]\nname = \"demo\"\n"))?
+        let insp = parse_args(["inspect", "proj", "--json"])?
+        let (insp_out, insp_rc) = run_inspect(insp)?
+        assert insp_rc == 0u8
+        assert insp_out.contains("\"detected\": \"python\"")
+
+        let p = parse_args(["port", "demo_fn", "--mode", "cdylib", "--dir", "proj"])?
+        let (port_out, port_rc) = run_port(p)?
+        assert port_rc == 0u8
+        assert port_out.contains("fast_demo_fn") || port_out.contains("blood_demo_fn")
+        assert std.sys.Fs.exists("proj/native/blood_demo_fn/package.blood")?
+        assert std.sys.Fs.exists("proj/native/blood_demo_fn/lib.blood")?
+        assert std.sys.Fs.exists("proj/.fast/ports/demo_fn/TASK.md")?
+    }
+}

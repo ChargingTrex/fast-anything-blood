@@ -1,0 +1,6 @@
+/// `fab`: pure-Blood benchmarking stats, bootstrap CI, verdict gates, and port scaffolding. Zero FFI.
+Package {
+    name: "fab"
+    version: "0.2.0"
+    caps: []
+}

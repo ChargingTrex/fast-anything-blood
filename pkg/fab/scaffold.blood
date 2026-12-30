@@ -1,0 +1,87 @@
+/// Pure template generators for staging isolated Blood `cdylib` or `wasm32` port packages.
+namespace fab
+
+/// Accepts non-empty lowercase ASCII identifiers starting with a letter (`[a-z][a-z0-9_]*`).
+pub fn valid_port_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let bytes: [u8] = name
+    let first = bytes[0]
+    if first < 'a' || first > 'z' { return false }
+    for c in bytes {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn render_port_package(name: str, target_mode: str) -> str {
+    let out = "/// Isolated $target_mode port staged by fast-anything-blood (pure compute, zero host needs).\n"
+    out.push("Package {\n")
+    out.push("    name: \"fast_$name\"\n")
+    out.push("    version: \"0.1.0\"\n")
+    out.push("    caps: []\n")
+    out.push("    ffi: Ffi { symbols: [\"fast_*\"] }\n")
+    out.push("}\n")
+    out
+}
+
+pub fn render_port_lib(name: str) -> str {
+    let out = "/// Pure Blood 0.0.26 export for `$name`. Keep `needs` empty and check `blood_last_trap_code()` on the host.\n"
+    out.push("namespace fast_$name\n\n")
+    out.push("/// Status codes: 0 = ok, -1 = output buffer too small, -2 = bad input.\n")
+    out.push("@export(\"fast_$name\")\n")
+    out.push("pub fn fast_$name(input: [u8], mut out: [u8], mut out_len: u64) -> i32 {\n")
+    out.push("    if out.len() < input.len() {\n")
+    out.push("        out_len = input.len()\n")
+    out.push("        return -1\n")
+    out.push("    }\n")
+    out.push("    for i in 0..input.len() {\n")
+    out.push("        out[i] = input[i]\n")
+    out.push("    }\n")
+    out.push("    out_len = input.len()\n")
+    out.push("    0\n")
+    out.push("}\n\n")
+    out.push("test \"fast_$name echoes bytes\" {\n")
+    out.push("    let src: [u8; 3] = b\"abc\"\n")
+    out.push("    let dst: [u8; 3] = b\"000\"\n")
+    out.push("    let n: u64 = 0\n")
+    out.push("    let rc = fast_$name(src, mut dst, mut n)\n")
+    out.push("    assert rc == 0 && n == 3 && dst == src\n")
+    out.push("}\n")
+    out
+}
+
+pub fn render_port_build_sh(name: str, target_mode: str) -> str {
+    let out = "#!/bin/sh\n"
+    out.push("set -eu\n")
+    out.push("blood check native/blood_$name\n")
+    out.push("blood lint native/blood_$name\n")
+    out.push("blood test native/blood_$name --release\n")
+    if target_mode == "wasm32" {
+        out.push("blood build native/blood_$name --target wasm32-unknown-unknown --emit cdylib -o native/blood_$name/fast_$name.wasm\n")
+    } else {
+        out.push("blood build native/blood_$name --emit cdylib --emit-header native/blood_$name/out.h --opt 3 -o native/blood_$name/libfast_$name.so\n")
+    }
+    out
+}
+
+pub fn render_port_task_md(name: str, target_mode: str) -> str {
+    let out = "# Port Task: `$name` ($target_mode)\n\n"
+    out.push("## Target\n\n")
+    out.push("- Export symbol: `fast_$name`\n")
+    out.push("- Package path: `native/blood_$name/`\n")
+    out.push("- Mode: `$target_mode` (pure compute, `caps: []`)\n\n")
+    out.push("## Verification Checklist\n\n")
+    out.push("- [ ] Record up to ~500 real runtime calls (inputs, outputs, mutations, errors).\n")
+    out.push("- [ ] Split ~80% dev fixtures and ~20% held-out witnesses (e.g. every 5th call).\n")
+    out.push("- [ ] Add edge cases: empty, huge, integer bounds, `NaN`/`-0.0`/`+0.0`/`Inf`, non-ASCII & invalid UTF-8.\n")
+    out.push("- [ ] Confirm `blood check`, `blood lint`, and `blood test --release` pass.\n")
+    if target_mode == "wasm32" {
+        out.push("- [ ] Call `__wasm_call_ctors()` once, use `blood_alloc`/`blood_free`, refresh views after `memory.grow`.\n")
+    } else {
+        out.push("- [ ] Call `blood_last_trap_code()` immediately on the same thread after every call.\n")
+    }
+    out.push("- [ ] Keep original host function behind `FAST_BLOOD_DISABLE=1` (also honoring `FAST_ANYTHING_DISABLE=1`).\n")
+    out.push("- [ ] Verify with `fab verify $name --base \"<base cmd>\" --cand \"<cand cmd>\" --runs 10`.\n")
+    out
+}

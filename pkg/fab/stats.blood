@@ -1,0 +1,332 @@
+/// Core statistics, paired bootstrap CI, and verification gates for `fast-anything-blood`.
+namespace fab
+
+/// One measured invocation of a command.
+pub struct Sample {
+    pub time_ns: u64
+    pub exit_code: u8 = 0u8
+    pub signal: u8 = 0u8
+    pub digest_hex: str = ""
+    pub timed_out: bool = false
+    pub truncated: bool = false
+}
+
+/// Configuration for evaluating an interleaved benchmark.
+@derive(Copy)
+pub struct BenchConfig {
+    pub runs: u64 = 10
+    pub warmup: u64 = 1
+    pub min_gain_pct: f64 = 3.0
+    pub max_slowdown_pct: f64 = 5.0
+    pub max_time_ms: Option<f64> = .None
+    pub check_stdout: bool = true
+    pub resamples: u64 = 2000
+}
+
+/// Per-run hard wall-time ceiling audit result.
+@derive(Copy)
+pub struct CapResult {
+    pub limit_ms: f64
+    pub observed_max_ms: f64
+    pub above: u64
+    pub runs: u64
+    pub passed: bool
+}
+
+/// Final verdict of a benchmark or verification run.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Verified
+    Inconclusive
+    Rejected
+    Mismatch
+}
+
+pub fn Verdict.as_str(v: Verdict) -> str {
+    match v {
+        .Verified => "verified"
+        .Inconclusive => "inconclusive"
+        .Rejected => "rejected"
+        .Mismatch => "mismatch"
+    }
+}
+
+pub fn Verdict.exit_code(v: Verdict) -> u8 {
+    match v {
+        .Verified => 0u8
+        .Inconclusive => 2u8
+        .Rejected => 2u8
+        .Mismatch => 3u8
+    }
+}
+
+/// Full benchmark evaluation summary.
+pub struct BenchReport {
+    pub verdict: Verdict
+    pub reason: str
+    pub runs_per_side: u64
+    pub warmup_pairs: u64
+    pub exit_match: bool
+    pub stdout_match: bool
+    pub checksum_checked: bool
+    pub base_median_ms: f64
+    pub base_min_ms: f64
+    pub base_max_ms: f64
+    pub base_digest: str
+    pub base_exit: u8
+    pub cand_median_ms: f64
+    pub cand_min_ms: f64
+    pub cand_max_ms: f64
+    pub cand_digest: str
+    pub cand_exit: u8
+    pub speedup: f64
+    pub ci_lo: f64
+    pub ci_hi: f64
+    pub min_gain_pct: f64
+    pub max_slowdown_pct: f64
+    pub cap: Option<CapResult>
+    pub base_times_ms: Vec<f64>
+    pub cand_times_ms: Vec<f64>
+}
+
+priv fn sort_f64_in_place(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        loop (j: u64 = i) {
+            if j == 0 || xs[j - 1] <= key {
+                xs[j] = key
+                break
+            }
+            xs[j] = xs[j - 1]
+            continue(j - 1)
+        }
+    }
+}
+
+pub fn median_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let copy: Vec<f64> = Vec.with_capacity<f64>(xs.len())
+    for x in xs {
+        copy.push(x)
+    }
+    sort_f64_in_place(mut copy)
+    let n = copy.len()
+    let mid = n / 2
+    if n % 2 == 1 {
+        copy[mid]
+    } else {
+        (copy[mid - 1] + copy[mid]) / 2.0
+    }
+}
+
+priv fn min_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let best = xs[0]
+    for x in xs {
+        if x < best { best = x }
+    }
+    best
+}
+
+priv fn max_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let best = xs[0]
+    for x in xs {
+        if x > best { best = x }
+    }
+    best
+}
+
+priv fn safe_ratio(numer: f64, denom: f64) -> f64 {
+    if denom <= 0.0 {
+        if numer > 0.0 { 1_000_000.0 } else { 1.0 }
+    } else {
+        numer / denom
+    }
+}
+
+/// Deterministic paired bootstrap 95% confidence interval for median(base) / median(cand).
+pub fn paired_bootstrap_ci(base: [f64], cand: [f64], resamples: u64, seed: u64) -> (f64, f64) {
+    let n = base.len()
+    if n == 0 || cand.len() != n || resamples == 0 {
+        return (1.0, 1.0)
+    }
+    let rng = std.rand.seeded(seed)
+    let ratios: Vec<f64> = Vec.with_capacity<f64>(resamples)
+    let b_draw: Vec<f64> = Vec.with_capacity<f64>(n)
+    let c_draw: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0..resamples {
+        b_draw.clear()
+        c_draw.clear()
+        for _ in 0..n {
+            let idx = rng.below(n)
+            b_draw.push(base[idx])
+            c_draw.push(cand[idx])
+        }
+        let mb = median_f64(b_draw)
+        let mc = median_f64(c_draw)
+        ratios.push(safe_ratio(mb, mc))
+    }
+    sort_f64_in_place(mut ratios)
+    let last = resamples - 1
+    let lo_idx = (last.to_f64() * 0.025).to_u64()
+    let hi_idx = (last.to_f64() * 0.975).to_u64()
+    (ratios[lo_idx], ratios[hi_idx])
+}
+
+/// Evaluates interleaved baseline and candidate samples against parity, cap, and CI gates.
+pub fn evaluate_bench(config: BenchConfig, base_samples: [Sample], cand_samples: [Sample]) -> BenchReport {
+    let n = base_samples.len()
+    let base_times: Vec<f64> = Vec.with_capacity<f64>(n)
+    let cand_times: Vec<f64> = Vec.with_capacity<f64>(cand_samples.len())
+
+    let base_exit: u8 = if n > 0 { base_samples[0].exit_code } else { 0u8 }
+    let base_sig: u8 = if n > 0 { base_samples[0].signal } else { 0u8 }
+    let base_digest: str = if n > 0 { base_samples[0].digest_hex.clone() } else { "" }
+
+    let cand_exit: u8 = if cand_samples.len() > 0 { cand_samples[0].exit_code } else { 0u8 }
+    let cand_sig: u8 = if cand_samples.len() > 0 { cand_samples[0].signal } else { 0u8 }
+    let cand_digest: str = if cand_samples.len() > 0 { cand_samples[0].digest_hex.clone() } else { "" }
+
+    let exit_match = n > 0 && cand_samples.len() == n && base_exit == cand_exit && base_sig == cand_sig
+    let stdout_match = if config.check_stdout {
+        n > 0 && cand_samples.len() == n && base_digest == cand_digest
+    } else {
+        true
+    }
+    let any_timeout = false
+    let any_truncated = false
+
+    for s in base_samples {
+        base_times.push(s.time_ns.to_f64() / 1_000_000.0)
+        if s.exit_code != base_exit || s.signal != base_sig { exit_match = false }
+        if config.check_stdout && s.digest_hex != base_digest { stdout_match = false }
+        if s.timed_out { any_timeout = true }
+        if s.truncated { any_truncated = true }
+    }
+    for s in cand_samples {
+        cand_times.push(s.time_ns.to_f64() / 1_000_000.0)
+        if s.exit_code != cand_exit || s.signal != cand_sig { exit_match = false }
+        if config.check_stdout && s.digest_hex != cand_digest { stdout_match = false }
+        if s.timed_out { any_timeout = true }
+        if s.truncated { any_truncated = true }
+    }
+
+    let base_med = median_f64(base_times)
+    let cand_med = median_f64(cand_times)
+    let base_min = min_f64(base_times)
+    let base_max = max_f64(base_times)
+    let cand_min = min_f64(cand_times)
+    let cand_max = max_f64(cand_times)
+    let speedup = safe_ratio(base_med, cand_med)
+    let ci = paired_bootstrap_ci(base_times, cand_times, config.resamples, 20260401)
+    let ci_lo = ci.0
+    let ci_hi = ci.1
+
+    let cap: Option<CapResult> = .None
+    let cap_failed = false
+    if config.max_time_ms is .Some(limit_ms) {
+        let above: u64 = 0
+        for t in cand_times {
+            if t > limit_ms { above += 1 }
+        }
+        let passed = above == 0
+        if !passed { cap_failed = true }
+        cap = .Some(CapResult {
+            limit_ms,
+            observed_max_ms: cand_max,
+            above,
+            runs: cand_times.len(),
+            passed,
+        })
+    }
+
+    let min_ratio = 1.0 + config.min_gain_pct / 100.0
+    let min_reg_ratio = 1.0 / (1.0 + config.max_slowdown_pct / 100.0)
+
+    let verdict: Verdict = .Rejected
+    let reason: str = ""
+    if any_timeout {
+        verdict = .Rejected
+        reason = "at least one run timed out"
+    } else if any_truncated {
+        verdict = .Rejected
+        reason = "at least one run exceeded stdout capture limit"
+    } else if !exit_match {
+        verdict = .Mismatch
+        reason = "exit code or signal mismatch (base=$base_exit, cand=$cand_exit)"
+    } else if !stdout_match {
+        verdict = .Mismatch
+        reason = "stdout BLAKE3 digest mismatch"
+    } else if cap_failed {
+        verdict = .Rejected
+        reason = "candidate exceeded max-time-ms cap (${fmt_fixed(cand_max, 3)} ms)"
+    } else if speedup >= min_ratio && ci_lo > 1.0 {
+        verdict = .Verified
+        reason = "speedup meets min_gain with 95% CI > 1.0 and all caps pass"
+    } else if speedup >= min_ratio && ci_lo <= 1.0 {
+        verdict = .Inconclusive
+        reason = "speedup 95% CI crosses 1.0 (${fmt_fixed(ci_lo, 4)}..${fmt_fixed(ci_hi, 4)})"
+    } else if speedup < min_reg_ratio {
+        verdict = .Rejected
+        reason = "candidate regressed beyond max slowdown (${fmt_fixed(speedup, 4)}x)"
+    } else {
+        verdict = .Rejected
+        reason = "speedup ${fmt_fixed(speedup, 4)}x below required ${fmt_fixed(min_ratio, 4)}x"
+    }
+
+    BenchReport {
+        verdict,
+        reason,
+        runs_per_side: n,
+        warmup_pairs: config.warmup,
+        exit_match,
+        stdout_match,
+        checksum_checked: config.check_stdout,
+        base_median_ms: base_med,
+        base_min_ms: base_min,
+        base_max_ms: base_max,
+        base_digest,
+        base_exit,
+        cand_median_ms: cand_med,
+        cand_min_ms: cand_min,
+        cand_max_ms: cand_max,
+        cand_digest,
+        cand_exit,
+        speedup,
+        ci_lo,
+        ci_hi,
+        min_gain_pct: config.min_gain_pct,
+        max_slowdown_pct: config.max_slowdown_pct,
+        cap,
+        base_times_ms: move base_times,
+        cand_times_ms: move cand_times,
+    }
+}
+
+/// Formats a finite non-negative or negative `f64` with fixed fractional digits.
+pub fn fmt_fixed(x: f64, decimals: u64) -> str {
+    let neg = x < 0.0
+    let abs_x = if neg { -x } else { x }
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled = (abs_x * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out = if neg { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    if decimals > 0 {
+        out.push(".")
+        let frac_s = ""
+        std.text.push_u64(mut frac_s, frac)
+        let pad = if decimals > frac_s.len() { decimals - frac_s.len() } else { 0 }
+        for _ in 0..pad {
+            out.push("0")
+        }
+        out.push(frac_s)
+    }
+    out
+}

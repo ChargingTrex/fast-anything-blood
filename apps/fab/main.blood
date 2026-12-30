@@ -1,0 +1,466 @@
+/// `fab` CLI: pure-Blood Fast Anything workflow (`inspect`, `bench`, `port`, `verify`).
+namespace fab_cli
+
+priv const VERSION: str = "fast-anything-blood 0.2.0 (pure Blood 0.0.26)\n"
+
+priv const HELP: str = r#"fast-anything-blood (fab) — pure-Blood profiling & verification CLI.
+
+Usage:
+  fab inspect [DIR] [--json]
+  fab bench --base CMD --cand CMD [OPTIONS]
+  fab port NAME [--mode cdylib|wasm32] [--dir DIR] [--force]
+  fab verify NAME --base CMD --cand CMD [OPTIONS]
+  fab --help | --version
+
+Bench / Verify options:
+  --base CMD            baseline shell command
+  --cand CMD            candidate shell command
+  --runs N              even number of measured runs per side (>= 6, default: 10)
+  --warmup N            warmup pairs before timing (default: 1)
+  --min-gain PCT        minimum median speedup percent required (default: 3.0)
+  --max-slowdown PCT    maximum allowed regression percent (default: 5.0)
+  --max-time-ms MS      hard per-run wall-time cap in ms for candidate
+  --timeout-ms MS       kill any single run exceeding MS milliseconds
+  --no-checksum         skip BLAKE3 stdout byte parity check
+  --no-fallback-check   (verify) skip FAST_BLOOD_DISABLE=1 fallback run
+  --json                emit JSON report
+
+Exit codes:
+  0  verified / ok
+  1  usage, spawn, or I/O error
+  2  inconclusive (95% CI crosses 1.0x) or rejected (gain/cap/timeout failure)
+  3  mismatch (exit code or stdout digest differs)
+"#
+
+priv struct CliError { priv message: str }
+
+@derive(Copy, Eq)
+priv enum Subcmd {
+    Help
+    Version
+    Inspect
+    Bench
+    Port
+    Verify
+}
+
+priv struct Args {
+    priv cmd: Subcmd = .Help
+    priv dir: str = "."
+    priv port_name: str = ""
+    priv target_mode: str = "cdylib"
+    priv force: bool = false
+    priv base_cmd: str = ""
+    priv cand_cmd: str = ""
+    priv runs: u64 = 10
+    priv warmup: u64 = 1
+    priv min_gain_pct: f64 = 3.0
+    priv max_slowdown_pct: f64 = 5.0
+    priv max_time_ms: Option<f64> = .None
+    priv timeout_ms: u64 = 0
+    priv check_stdout: bool = true
+    priv check_fallback: bool = true
+    priv json: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let raw = std.os.args()
+    let parsed: Result<Args, CliError> = try { parse_args(raw)? }
+    let args = match parsed {
+        .Ok(a) => a
+        .Err(err) => {
+            std.sys.Stdio.eprintln("fab: ${err.message}")
+            return 1u8
+        }
+    }
+    let res: Result<(str, u8), CliError> = try { dispatch(args)? }
+    match res {
+        .Ok((text, code)) => {
+            if text.len() > 0 {
+                std.sys.Stdio.write_out(text) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("fab: write failed ($e)")
+                        return 1u8
+                    }
+                }
+            }
+            code
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("fab: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn next_arg(raw: [str], idx: u64, flag: str) -> str fails { CliError } {
+    if idx >= raw.len() {
+        fail CliError { message: "missing value for $flag" }
+    }
+    raw[idx].clone()
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { CliError } {
+    std.num.parse_u64(val) catch {
+        _ => fail CliError { message: "invalid integer for $flag: $val" }
+    }
+}
+
+priv fn parse_f64_flag(val: str, flag: str) -> f64 fails { CliError } {
+    std.num.parse_f64(val) catch {
+        _ => fail CliError { message: "invalid number for $flag: $val" }
+    }
+}
+
+priv fn parse_args(raw: [str]) -> Args fails { CliError } {
+    let a = Args {}
+    if raw.len() == 0 {
+        return a
+    }
+    let head = raw[0]
+    if head == "-h" || head == "--help" || head == "help" {
+        a.cmd = .Help
+        return a
+    }
+    if head == "-V" || head == "--version" || head == "version" {
+        a.cmd = .Version
+        return a
+    }
+    let i: u64 = 1
+    if head == "inspect" {
+        a.cmd = .Inspect
+    } else if head == "bench" {
+        a.cmd = .Bench
+    } else if head == "port" {
+        a.cmd = .Port
+        if i < raw.len() && !raw[i].starts_with("-") {
+            a.port_name = raw[i].clone()
+            i += 1
+        }
+    } else if head == "verify" {
+        a.cmd = .Verify
+        if i < raw.len() && !raw[i].starts_with("-") {
+            a.port_name = raw[i].clone()
+            i += 1
+        }
+    } else {
+        fail CliError { message: "unknown subcommand '$head' (try --help)" }
+    }
+
+    while i < raw.len() {
+        let tok = raw[i]
+        if tok == "--json" {
+            a.json = true
+        } else if tok == "--force" {
+            a.force = true
+        } else if tok == "--no-checksum" {
+            a.check_stdout = false
+        } else if tok == "--no-fallback-check" {
+            a.check_fallback = false
+        } else if tok == "--dir" {
+            i += 1
+            a.dir = next_arg(raw, i, "--dir")?
+        } else if tok == "--mode" {
+            i += 1
+            a.target_mode = next_arg(raw, i, "--mode")?
+        } else if tok == "--base" {
+            i += 1
+            a.base_cmd = next_arg(raw, i, "--base")?
+        } else if tok == "--cand" {
+            i += 1
+            a.cand_cmd = next_arg(raw, i, "--cand")?
+        } else if tok == "--runs" {
+            i += 1
+            let v = next_arg(raw, i, "--runs")?
+            a.runs = parse_u64_flag(v, "--runs")?
+        } else if tok == "--warmup" {
+            i += 1
+            let v = next_arg(raw, i, "--warmup")?
+            a.warmup = parse_u64_flag(v, "--warmup")?
+        } else if tok == "--min-gain" {
+            i += 1
+            let v = next_arg(raw, i, "--min-gain")?
+            a.min_gain_pct = parse_f64_flag(v, "--min-gain")?
+        } else if tok == "--max-slowdown" {
+            i += 1
+            let v = next_arg(raw, i, "--max-slowdown")?
+            a.max_slowdown_pct = parse_f64_flag(v, "--max-slowdown")?
+        } else if tok == "--max-time-ms" {
+            i += 1
+            let v = next_arg(raw, i, "--max-time-ms")?
+            a.max_time_ms = .Some(parse_f64_flag(v, "--max-time-ms")?)
+        } else if tok == "--timeout-ms" {
+            i += 1
+            let v = next_arg(raw, i, "--timeout-ms")?
+            a.timeout_ms = parse_u64_flag(v, "--timeout-ms")?
+        } else if tok == "-h" || tok == "--help" {
+            a.cmd = .Help
+            return a
+        } else if tok.starts_with("-") {
+            fail CliError { message: "unknown flag '$tok'" }
+        } else if a.cmd == .Inspect {
+            a.dir = tok.clone()
+        } else {
+            fail CliError { message: "unexpected operand '$tok'" }
+        }
+        i += 1
+    }
+
+    if a.cmd == .Bench || a.cmd == .Verify {
+        if a.base_cmd.len() == 0 || a.cand_cmd.len() == 0 {
+            fail CliError { message: "both --base and --cand are required" }
+        }
+        if a.runs < 6 || a.runs % 2 != 0 {
+            fail CliError { message: "--runs must be an even integer >= 6" }
+        }
+        if a.min_gain_pct < 0.0 || a.max_slowdown_pct < 0.0 {
+            fail CliError { message: "--min-gain and --max-slowdown must be >= 0" }
+        }
+    }
+    if a.cmd == .Port || a.cmd == .Verify {
+        if !fab.valid_port_name(a.port_name) {
+            fail CliError { message: "port name must match [a-z][a-z0-9_]* (got '${a.port_name}')" }
+        }
+    }
+    if a.cmd == .Port {
+        if a.target_mode != "cdylib" && a.target_mode != "wasm32" {
+            fail CliError { message: "--mode must be 'cdylib' or 'wasm32'" }
+        }
+    }
+    a
+}
+
+priv fn dispatch(a: Args) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    match a.cmd {
+        .Help => (HELP.clone(), 0u8)
+        .Version => (VERSION.clone(), 0u8)
+        .Inspect => run_inspect(a)?
+        .Port => run_port(a)?
+        .Bench => run_bench(a)?
+        .Verify => run_verify(a)?
+    }
+}
+
+priv fn has_file(dir: str, rel: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    let p = std.path.join(dir, rel)
+    std.sys.Fs.exists(p) catch {
+        e => fail CliError { message: "failed to stat '$p': $e" }
+    }
+}
+
+priv fn run_inspect(a: Args) -> (str, u8) needs { std.sys.Fs } fails { CliError } {
+    let is_blood = has_file(a.dir, "workspace.blood")? || has_file(a.dir, "package.blood")?
+    let is_py = has_file(a.dir, "pyproject.toml")? || has_file(a.dir, "requirements.txt")?
+    let is_js = has_file(a.dir, "package.json")?
+    let is_go = has_file(a.dir, "go.mod")?
+    let is_rb = has_file(a.dir, "Gemfile")?
+    let is_php = has_file(a.dir, "composer.json")?
+    let has_native = has_file(a.dir, "native")?
+    let has_ports = has_file(a.dir, ".fast/ports")?
+
+    let kind = "unknown"
+    let mode = "unknown"
+    let hints: Vec<str> = []
+    if is_blood {
+        kind = "blood"
+        mode = "Mode A (optimize Blood)"
+        hints.push("blood profile ENTRY --save baseline")
+        hints.push("blood profile ENTRY --lines --alloc --heap-live")
+        hints.push("blood bench --save baseline")
+    } else if is_py {
+        kind = "python"
+        mode = "Mode B (port hot 5% to Blood cdylib)"
+        hints.push("Profile with cProfile or py-spy to find a pure CPU-bound function")
+        hints.push("fab port <name> --mode cdylib")
+    } else if is_js {
+        kind = "javascript/typescript"
+        mode = "Mode B (port hot 5% to Blood wasm32)"
+        hints.push("Profile with node --cpu-prof to find a pure CPU-bound function")
+        hints.push("fab port <name> --mode wasm32")
+    } else if is_go {
+        kind = "go"
+        mode = "Mode B (port hot 5% to Blood cdylib)"
+        hints.push("Profile with go test -cpuprofile=cpu.prof")
+        hints.push("fab port <name> --mode cdylib")
+    } else if is_rb {
+        kind = "ruby"
+        mode = "Mode B (port hot 5% to Blood cdylib)"
+        hints.push("Profile with stackprof or rbspy")
+        hints.push("fab port <name> --mode cdylib")
+    } else if is_php {
+        kind = "php"
+        mode = "Mode B (port hot 5% to Blood cdylib)"
+        hints.push("Profile with excimer or xhprof")
+        hints.push("fab port <name> --mode cdylib")
+    } else {
+        hints.push("No recognized project manifest found in '${a.dir}'")
+        hints.push("Run `fab bench --base CMD --cand CMD` directly to compare commands")
+    }
+
+    let report = fab.InspectReport {
+        dir: a.dir.clone(),
+        kind,
+        mode,
+        hints: move hints,
+        has_native,
+        has_ports,
+    }
+    let text = if a.json {
+        fab.format_inspect_json(report)
+    } else {
+        fab.format_inspect_text(report)
+    }
+    (text, 0u8)
+}
+
+priv fn write_scaffold_file(path: str, content: str, force: bool) needs { std.sys.Fs } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail CliError { message: "failed to stat '$path': $e" }
+    }
+    if exists && !force {
+        fail CliError { message: "refusing to overwrite existing file '$path' (pass --force)" }
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        e => fail CliError { message: "failed to write '$path': $e" }
+    }
+}
+
+priv fn run_port(a: Args) -> (str, u8) needs { std.sys.Fs } fails { CliError } {
+    let pkg_dir = std.path.join(a.dir, "native/blood_${a.port_name}")
+    let task_dir = std.path.join(a.dir, ".fast/ports/${a.port_name}")
+    std.sys.Fs.make_dir_all(pkg_dir) catch {
+        e => fail CliError { message: "failed to create '$pkg_dir': $e" }
+    }
+    std.sys.Fs.make_dir_all(task_dir) catch {
+        e => fail CliError { message: "failed to create '$task_dir': $e" }
+    }
+    let pkg_path = std.path.join(pkg_dir, "package.blood")
+    let lib_path = std.path.join(pkg_dir, "lib.blood")
+    let build_path = std.path.join(pkg_dir, "build.sh")
+    let task_path = std.path.join(task_dir, "TASK.md")
+
+    write_scaffold_file(pkg_path, fab.render_port_package(a.port_name, a.target_mode), a.force)?
+    write_scaffold_file(lib_path, fab.render_port_lib(a.port_name), a.force)?
+    write_scaffold_file(build_path, fab.render_port_build_sh(a.port_name, a.target_mode), a.force)?
+    write_scaffold_file(task_path, fab.render_port_task_md(a.port_name, a.target_mode), a.force)?
+
+    let out = ""
+    out.push("staged ${a.target_mode} port '${a.port_name}':\n")
+    out.push("  - $pkg_path\n")
+    out.push("  - $lib_path\n")
+    out.push("  - $build_path\n")
+    out.push("  - $task_path\n")
+    out.push("next: edit $lib_path, then run `sh $build_path`\n")
+    (out, 0u8)
+}
+
+priv fn run_one(script: str, timeout_ms: u64) -> fab.Sample needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.shell_command(script)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if timeout_ms > 0 {
+        cmd.timeout_ns = timeout_ms * 1_000_000
+    }
+    let t0 = std.perf.now_ns()
+    let out = std.sys.run_bytes(cmd, 0) catch {
+        e => {
+            if e.kind is .TimedOut {
+                let t1 = std.perf.now_ns()
+                let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+                return fab.Sample { time_ns: elapsed, timed_out: true }
+            }
+            fail CliError { message: "failed to run '$script': $e" }
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+    let exit_code: u8 = 0u8
+    let signal: u8 = 0u8
+    match out.status {
+        .Code { code } => { exit_code = code }
+        .Signal { number } => { signal = number }
+        .Unknown => { exit_code = 255u8 }
+    }
+    let digest = std.hash.blake3(out.stdout.view_of())
+    let hex = std.enc.hex_32(digest)
+    fab.Sample {
+        time_ns: elapsed,
+        exit_code,
+        signal,
+        digest_hex: hex,
+        timed_out: out.timed_out,
+        truncated: out.truncated,
+    }
+}
+
+priv fn run_bench_core(a: Args) -> fab.BenchReport needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    for _ in 0..a.warmup {
+        let _ = run_one(a.base_cmd, a.timeout_ms)?
+        let _ = run_one(a.cand_cmd, a.timeout_ms)?
+    }
+    let base_samples: Vec<fab.Sample> = Vec.with_capacity<fab.Sample>(a.runs)
+    let cand_samples: Vec<fab.Sample> = Vec.with_capacity<fab.Sample>(a.runs)
+    for i in 0..a.runs {
+        if i % 2 == 0 {
+            base_samples.push(run_one(a.base_cmd, a.timeout_ms)?)
+            cand_samples.push(run_one(a.cand_cmd, a.timeout_ms)?)
+        } else {
+            cand_samples.push(run_one(a.cand_cmd, a.timeout_ms)?)
+            base_samples.push(run_one(a.base_cmd, a.timeout_ms)?)
+        }
+    }
+    let cfg = fab.BenchConfig {
+        runs: a.runs,
+        warmup: a.warmup,
+        min_gain_pct: a.min_gain_pct,
+        max_slowdown_pct: a.max_slowdown_pct,
+        max_time_ms: a.max_time_ms,
+        check_stdout: a.check_stdout,
+        resamples: 2000,
+    }
+    fab.evaluate_bench(cfg, base_samples, cand_samples)
+}
+
+priv fn run_bench(a: Args) -> (str, u8) needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let report = run_bench_core(a)?
+    let text = if a.json { fab.format_bench_json(report) } else { fab.format_bench_text(report) }
+    (text, report.verdict.exit_code())
+}
+
+priv fn run_verify(a: Args) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let report = run_bench_core(a)?
+    let code = report.verdict.exit_code()
+    let has_pkg = has_file(a.dir, "native/blood_${a.port_name}/package.blood")?
+    let has_task = has_file(a.dir, ".fast/ports/${a.port_name}/TASK.md")?
+
+    let fallback_ok = true
+    let fallback_checked = false
+    if a.check_fallback {
+        fallback_checked = true
+        let fb = run_one("FAST_BLOOD_DISABLE=1 FAST_ANYTHING_DISABLE=1 ${a.cand_cmd}", a.timeout_ms)?
+        let status_ok = fb.exit_code == report.base_exit && !fb.timed_out && !fb.truncated
+        let digest_ok = if a.check_stdout { fb.digest_hex == report.base_digest } else { true }
+        fallback_ok = status_ok && digest_ok
+    }
+
+    if fallback_checked && !fallback_ok {
+        code = 3u8
+    }
+
+    if a.json {
+        let base_json = fab.format_bench_json(report)
+        let extra = ""
+        extra.push("{\n  \"port\": \"${a.port_name}\",\n")
+        extra.push("  \"has_package\": $has_pkg,\n")
+        extra.push("  \"has_task_md\": $has_task,\n")
+        extra.push("  \"fallback_checked\": $fallback_checked,\n")
+        extra.push("  \"fallback_ok\": $fallback_ok,\n")
+        extra.push("  \"bench\": $base_json}\n")
+        (extra, code)
+    } else {
+        let out = fab.format_bench_text(report)
+        out.push("port:   ${a.port_name} (package=$has_pkg, task_md=$has_task)\n")
+        out.push("fb:     checked=$fallback_checked ok=$fallback_ok (FAST_BLOOD_DISABLE=1)\n")
+        (out, code)
+    }
+}

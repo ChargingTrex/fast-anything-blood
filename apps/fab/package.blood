@@ -1,0 +1,7 @@
+/// `fab_cli`: pure-Blood CLI for fast-anything-blood (inspect, bench, port, verify). Zero FFI.
+Package {
+    name: "fab_cli"
+    version: "0.2.0"
+    entry: "fab_cli.main"
+    deps: [Dep { name: "fab" }]
+}

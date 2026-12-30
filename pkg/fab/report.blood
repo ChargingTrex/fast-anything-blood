@@ -1,0 +1,177 @@
+/// Human-readable and JSON report formatting for `fast-anything-blood`.
+namespace fab
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let raw: [u8] = s
+    for c in raw {
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_str("?")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn push_f64_array(mut b: std.bytes.Bytes, xs: [f64], decimals: u64) {
+    b.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(fmt_fixed(xs[i], decimals))
+    }
+    b.push_byte(']')
+}
+
+priv fn push_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v { b.push_str("true") } else { b.push_str("false") }
+}
+
+pub fn format_bench_text(r: BenchReport) -> str {
+    let out = ""
+    out.push("status: ${r.verdict.as_str()} (runs=${r.runs_per_side}/side, warmup=${r.warmup_pairs})\n")
+    out.push("parity: exit_match=${r.exit_match} stdout_match=${r.stdout_match} (blake3)\n")
+    out.push("time:   base=${fmt_fixed(r.base_median_ms, 3)} ms [${fmt_fixed(r.base_min_ms, 3)}..${fmt_fixed(r.base_max_ms, 3)}]")
+    out.push(" -> cand=${fmt_fixed(r.cand_median_ms, 3)} ms [${fmt_fixed(r.cand_min_ms, 3)}..${fmt_fixed(r.cand_max_ms, 3)}]\n")
+    out.push("ratio:  ${fmt_fixed(r.speedup, 4)}x (95% CI ${fmt_fixed(r.ci_lo, 4)}..${fmt_fixed(r.ci_hi, 4)})\n")
+    if r.cap is .Some(c) {
+        let cap_word = if c.passed { "pass" } else { "fail" }
+        out.push("cap:    max_time_ms=${fmt_fixed(c.limit_ms, 3)} observed_max=${fmt_fixed(c.observed_max_ms, 3)} above=${c.above}/${c.runs} (${cap_word})\n")
+    }
+    out.push("rss:    unavailable (use scripts/interleave_bench.py for per-process peak RSS)\n")
+    out.push("note:   ${r.reason}\n")
+    out
+}
+
+pub fn format_bench_json(r: BenchReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    b.push_str("  \"status\": ")
+    push_json_str(mut b, r.verdict.as_str())
+    b.push_str(",\n  \"reason\": ")
+    push_json_str(mut b, r.reason)
+    b.push_str(",\n  \"runs_per_side\": ")
+    b.push_u64(r.runs_per_side)
+    b.push_str(",\n  \"warmup_pairs\": ")
+    b.push_u64(r.warmup_pairs)
+    b.push_str(",\n  \"exit_match\": ")
+    push_bool(mut b, r.exit_match)
+    b.push_str(",\n  \"stdout_match\": ")
+    push_bool(mut b, r.stdout_match)
+    b.push_str(",\n  \"checksum_algorithm\": \"blake3\"")
+    b.push_str(",\n  \"checksum_checked\": ")
+    push_bool(mut b, r.checksum_checked)
+    b.push_str(",\n  \"speedup\": ")
+    b.push_str(fmt_fixed(r.speedup, 4))
+    b.push_str(",\n  \"speedup_ci95\": [")
+    b.push_str(fmt_fixed(r.ci_lo, 4))
+    b.push_str(", ")
+    b.push_str(fmt_fixed(r.ci_hi, 4))
+    b.push_str("]")
+    b.push_str(",\n  \"peak_rss_mib\": null")
+    b.push_str(",\n  \"base\": {\n")
+    b.push_str("    \"median_time_ms\": ")
+    b.push_str(fmt_fixed(r.base_median_ms, 3))
+    b.push_str(",\n    \"min_time_ms\": ")
+    b.push_str(fmt_fixed(r.base_min_ms, 3))
+    b.push_str(",\n    \"max_time_ms\": ")
+    b.push_str(fmt_fixed(r.base_max_ms, 3))
+    b.push_str(",\n    \"exit_code\": ")
+    b.push_u64(r.base_exit.to_u64())
+    b.push_str(",\n    \"stdout_blake3\": ")
+    push_json_str(mut b, r.base_digest)
+    b.push_str("\n  }")
+    b.push_str(",\n  \"cand\": {\n")
+    b.push_str("    \"median_time_ms\": ")
+    b.push_str(fmt_fixed(r.cand_median_ms, 3))
+    b.push_str(",\n    \"min_time_ms\": ")
+    b.push_str(fmt_fixed(r.cand_min_ms, 3))
+    b.push_str(",\n    \"max_time_ms\": ")
+    b.push_str(fmt_fixed(r.cand_max_ms, 3))
+    b.push_str(",\n    \"exit_code\": ")
+    b.push_u64(r.cand_exit.to_u64())
+    b.push_str(",\n    \"stdout_blake3\": ")
+    push_json_str(mut b, r.cand_digest)
+    b.push_str("\n  }")
+    b.push_str(",\n  \"cap\": ")
+    if r.cap is .Some(c) {
+        b.push_str("{\"max_time_ms\": ")
+        b.push_str(fmt_fixed(c.limit_ms, 3))
+        b.push_str(", \"observed_max_ms\": ")
+        b.push_str(fmt_fixed(c.observed_max_ms, 3))
+        b.push_str(", \"above\": ")
+        b.push_u64(c.above)
+        b.push_str(", \"runs\": ")
+        b.push_u64(c.runs)
+        b.push_str(", \"pass\": ")
+        push_bool(mut b, c.passed)
+        b.push_byte('}')
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\n  \"thresholds\": {\"min_gain_pct\": ")
+    b.push_str(fmt_fixed(r.min_gain_pct, 2))
+    b.push_str(", \"max_slowdown_pct\": ")
+    b.push_str(fmt_fixed(r.max_slowdown_pct, 2))
+    b.push_str("}")
+    b.push_str(",\n  \"samples\": {\n    \"base_time_ms\": ")
+    push_f64_array(mut b, r.base_times_ms, 3)
+    b.push_str(",\n    \"cand_time_ms\": ")
+    push_f64_array(mut b, r.cand_times_ms, 3)
+    b.push_str("\n  }\n}\n")
+    b.to_str() ?? "{}\n"
+}
+
+/// Structured project inspection summary.
+pub struct InspectReport {
+    pub dir: str
+    pub kind: str
+    pub mode: str
+    pub hints: Vec<str>
+    pub has_native: bool
+    pub has_ports: bool
+}
+
+pub fn format_inspect_text(r: InspectReport) -> str {
+    let out = ""
+    out.push("dir:        ${r.dir}\n")
+    out.push("detected:   ${r.kind}\n")
+    out.push("mode:       ${r.mode}\n")
+    out.push("staged:     native=${r.has_native} ports=${r.has_ports}\n")
+    out.push("next steps:\n")
+    for h in r.hints {
+        out.push("  - $h\n")
+    }
+    out
+}
+
+pub fn format_inspect_json(r: InspectReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"dir\": ")
+    push_json_str(mut b, r.dir)
+    b.push_str(",\n  \"detected\": ")
+    push_json_str(mut b, r.kind)
+    b.push_str(",\n  \"mode\": ")
+    push_json_str(mut b, r.mode)
+    b.push_str(",\n  \"has_native\": ")
+    push_bool(mut b, r.has_native)
+    b.push_str(",\n  \"has_ports\": ")
+    push_bool(mut b, r.has_ports)
+    b.push_str(",\n  \"next_steps\": [")
+    for i in 0..r.hints.len() {
+        if i > 0 { b.push_str(", ") }
+        push_json_str(mut b, r.hints[i])
+    }
+    b.push_str("]\n}\n")
+    b.to_str() ?? "{}\n"
+}

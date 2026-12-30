@@ -1,0 +1,99 @@
+/// Unit tests for `fab` statistics, bootstrap CI, verdict gates, reports, and scaffolding.
+namespace fab
+
+priv fn make_samples(times_ms: [u64], exit_code: u8, digest: str) -> Vec<Sample> {
+    let out: Vec<Sample> = Vec.with_capacity<Sample>(times_ms.len())
+    for t in times_ms {
+        out.push(Sample {
+            time_ns: t * 1_000_000,
+            exit_code,
+            signal: 0u8,
+            digest_hex: digest.clone(),
+            timed_out: false,
+            truncated: false,
+        })
+    }
+    out
+}
+
+test "median handles odd and even lengths" {
+    let odd: Vec<f64> = [30.0, 10.0, 20.0]
+    let even: Vec<f64> = [40.0, 10.0, 30.0, 20.0]
+    assert median_f64(odd) == 20.0
+    assert median_f64(even) == 25.0
+    assert median_f64([]) == 0.0
+}
+
+test "fmt_fixed rounds and zero-pads decimals" {
+    assert fmt_fixed(1.23456, 3) == "1.235"
+    assert fmt_fixed(2.004, 3) == "2.004"
+    assert fmt_fixed(0.0, 2) == "0.00"
+    assert fmt_fixed(-3.5, 2) == "-3.50"
+}
+
+test "evaluate_bench verifies clear speedup with matching digests" {
+    let base_t: Vec<u64> = [100, 102, 98, 101, 99, 100]
+    let cand_t: Vec<u64> = [50, 51, 49, 50, 52, 48]
+    let base = make_samples(base_t, 0u8, "deadbeef")
+    let cand = make_samples(cand_t, 0u8, "deadbeef")
+    let cfg = BenchConfig { runs: 6, warmup: 1, min_gain_pct: 10.0, resamples: 400 }
+    let r = evaluate_bench(cfg, base, cand)
+    assert r.verdict == .Verified
+    assert r.verdict.exit_code() == 0u8
+    assert r.exit_match
+    assert r.stdout_match
+    assert r.speedup > 1.9 && r.ci_lo > 1.5
+    let json = format_bench_json(r)
+    assert json.contains("\"status\": \"verified\"")
+    assert json.contains("\"checksum_algorithm\": \"blake3\"")
+}
+
+test "evaluate_bench returns Mismatch on digest difference" {
+    let base_t: Vec<u64> = [100, 100, 100, 100, 100, 100]
+    let cand_t: Vec<u64> = [50, 50, 50, 50, 50, 50]
+    let base = make_samples(base_t, 0u8, "aaaa")
+    let cand = make_samples(cand_t, 0u8, "bbbb")
+    let r = evaluate_bench(BenchConfig { runs: 6, resamples: 200 }, base, cand)
+    assert r.verdict == .Mismatch
+    assert r.verdict.exit_code() == 3u8
+    assert !r.stdout_match
+}
+
+test "evaluate_bench rejects single-run cap spike even if median improves" {
+    let base_t: Vec<u64> = [100, 100, 100, 100, 100, 100]
+    let cand_t: Vec<u64> = [40, 40, 40, 40, 40, 120]
+    let base = make_samples(base_t, 0u8, "same")
+    let cand = make_samples(cand_t, 0u8, "same")
+    let cfg = BenchConfig { runs: 6, min_gain_pct: 10.0, max_time_ms: .Some(80.0), resamples: 200 }
+    let r = evaluate_bench(cfg, base, cand)
+    assert r.verdict == .Rejected
+    assert r.verdict.exit_code() == 2u8
+    assert r.cap is .Some(c) && !c.passed && c.above == 1
+}
+
+test "evaluate_bench marks noisy speedup as Inconclusive" {
+    let base_t: Vec<u64> = [100, 40, 100, 40, 100, 40]
+    let cand_t: Vec<u64> = [40, 100, 40, 100, 40, 100]
+    let base = make_samples(base_t, 0u8, "ok")
+    let cand = make_samples(cand_t, 0u8, "ok")
+    let cfg = BenchConfig { runs: 6, min_gain_pct: 0.0, resamples: 400 }
+    let r = evaluate_bench(cfg, base, cand)
+    assert r.verdict == .Inconclusive
+    assert r.verdict.exit_code() == 2u8
+}
+
+test "valid_port_name and scaffold templates" {
+    assert valid_port_name("hash_fast")
+    assert valid_port_name("sum2")
+    assert !valid_port_name("")
+    assert !valid_port_name("2bad")
+    assert !valid_port_name("Bad-Name")
+    let pkg = render_port_package("sum_fast", "cdylib")
+    let lib = render_port_lib("sum_fast")
+    let sh = render_port_build_sh("sum_fast", "wasm32")
+    let task = render_port_task_md("sum_fast", "wasm32")
+    assert pkg.contains("name: \"fast_sum_fast\"") && pkg.contains("caps: []")
+    assert lib.contains("@export(\"fast_sum_fast\")")
+    assert sh.contains("--target wasm32-unknown-unknown")
+    assert task.contains("FAST_BLOOD_DISABLE=1")
+}

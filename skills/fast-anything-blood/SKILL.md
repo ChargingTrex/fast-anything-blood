@@ -108,7 +108,13 @@ Follow [references/verification-and-auditing.md](references/verification-and-aud
 3. Run interleaved A/B benchmarking (`>= 6` even runs, default `10`), including
    marshaling, loading, and startup in the timed path:
    - Blood vs rival: `blood profile ENTRY --against CMD --runs 10`
-   - General command pairs (wall time + peak RSS + 95% bootstrap CI + caps):
+   - Pure-Blood CLI (`pkg/fab` + `apps/fab`, BLAKE3 stdout parity, `AB`/`BA`, 95% bootstrap CI, per-run `--max-time-ms`, plus `inspect` / `port` / `verify`):
+     ```sh
+     fab bench --base "<baseline command>" --cand "<candidate command>" \
+       --runs 10 --min-gain 5 --max-slowdown 5 --json
+     fab verify <name> --base "<baseline command>" --cand "<candidate command>" --runs 10
+     ```
+   - General command pairs with per-process peak RSS caps (`--max-memory-mib`, via `os.wait4`):
      ```sh
      python3 scripts/interleave_bench.py \
        --base "<baseline command>" \
