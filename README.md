@@ -8,16 +8,15 @@ A [Blood](https://github.com/anomalyco/blood)-native agent skill and interleaved
 
 ## What's Included
 
-```text
-skills/fast-anything-blood/
-├── SKILL.md                             # Core 6-step workflow & mode router
-├── references/
-│   ├── blood-optimization.md            # Mode A: blood profile, blood bench, clone elimination, SIMD, @budget
-│   ├── porting-to-blood.md              # Mode B: cdylib & wasm32 ports, trap firewall, reversible host bridges
-│   └── verification-and-auditing.md     # 3-tier parity checks, pkg/verify, interleaved CI & cap auditing
-└── scripts/
-    └── interleave_bench.py              # Zero-dependency Python 3 AB/BA benchmark harness
-```
+## Skill Files & References
+
+| File | Purpose |
+| --- | --- |
+| [`skills/fast-anything-blood/SKILL.md`](skills/fast-anything-blood/SKILL.md) | Core 6-step workflow, mode router, and non-negotiable rules |
+| [`skills/fast-anything-blood/references/blood-optimization.md`](skills/fast-anything-blood/references/blood-optimization.md) | Mode A: `blood profile`, `blood bench`, clone elimination, SIMD/SoA, parallelism, build flags, and `@budget` |
+| [`skills/fast-anything-blood/references/porting-to-blood.md`](skills/fast-anything-blood/references/porting-to-blood.md) | Mode B: `cdylib` and `wasm32` ports, `@export` ABI rules, trap firewall, and reversible Python/Node bridges |
+| [`skills/fast-anything-blood/references/verification-and-auditing.md`](skills/fast-anything-blood/references/verification-and-auditing.md) | 3-tier parity checks, held-out replay, `pkg/verify`, interleaved CI, and every-run caps |
+| [`skills/fast-anything-blood/scripts/interleave_bench.py`](skills/fast-anything-blood/scripts/interleave_bench.py) | Zero-dependency Python 3 AB/BA interleaved benchmark harness |
 
 - **Mode A — Optimize Blood code:** Uses `blood profile` (`--lines`, `--callers`, `--alloc`, `--heap-live`, `--static`, `--prove`, `--against`), `blood bench`, silent-clone/allocation elimination (`get_view`, `append_move`, `view str`, `std.bytes.Bytes`, `std.json.Cursor`, `VecDeque`, `SecureMap`), `@derive(std.SoA)`, `std.simd`, `par_for_chunks_mut`, `@overflow(wrap)`, `--opt 3`/`--lto thin`/`--pgo`, and `@budget` regression guards.
 - **Mode B — Port the slow 5% to Blood:** Replaces Rust/Cargo/PyO3/`napi-rs` with pure `needs`-free Blood `cdylib` (`@export("fast_<name>")`) or `wasm32-unknown-unknown` micro-packages, including:
@@ -29,10 +28,11 @@ skills/fast-anything-blood/
 
 ## Installation
 
-### Via `skills` CLI
+### Via `skills` CLI (`skills.sh`)
 
 ```sh
-npx skills add ChargingTrex/fast-anything-blood
+npx skills add ChargingTrex/fast-anything-blood --skill fast-anything-blood
+npx skills add ChargingTrex/fast-anything-blood --list
 ```
 
 ### Antigravity / Workspace `.agents/skills/`
@@ -64,9 +64,12 @@ python3 skills/fast-anything-blood/scripts/interleave_bench.py \
 
 Exit codes: `0` (`verified`), `2` (`inconclusive` or `rejected`), `3` (`mismatch` on exit code or stdout SHA-256).
 
-## Credits
+## References
 
-Workflow inspired by [`EL4CTEO/fast-anything`](https://github.com/EL4CTEO/fast-anything). Blood syntax, `std`, FFI, and profiling guidance verified against [`anomalyco/blood`](https://github.com/anomalyco/blood) `0.0.26`.
+- [anomalyco/blood](https://github.com/anomalyco/blood) — Canonical Blood compiler and standard library (tested against `0.0.26`; offline CLI guides: `blood guide ffi`, `blood guide perf`, `blood guide testing`, `blood guide packages`, `blood guide traps`, `blood guide std`).
+- [Blood Verification Library (`pkg/verify`)](https://github.com/anomalyco/blood/blob/dev/pkg/verify/README.md) — Property-based, differential, and mutation testing engines.
+- [anomalyco/blood-benchmarks](https://github.com/anomalyco/blood-benchmarks) — Upstream reproducible Blood benchmark suite and methodology.
+- [EL4CTEO/fast-anything](https://github.com/EL4CTEO/fast-anything) — Original Rust-targeted Fast Anything workflow that inspired this Blood adaptation.
 
 ## License
 

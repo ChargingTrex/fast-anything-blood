@@ -146,3 +146,19 @@ host implementation behind `FAST_BLOOD_DISABLE=1` (also honoring
 5. **Respect Blood `v0.0.26` syntax:** no `/* */`, no `let mut`, no `as`
    casts, no `Clone` in `@derive(...)`, and use `.Some(x)`/`.None` and
    `mut` at call sites.
+
+## References
+
+### Bundled Skill Files
+
+- [references/blood-optimization.md](references/blood-optimization.md) — Mode A profiling (`blood profile`, `blood bench`), silent-clone elimination, SIMD/SoA, parallelism, build flags, and `@budget`.
+- [references/porting-to-blood.md](references/porting-to-blood.md) — Mode B `cdylib` and `wasm32` ports, `@export` ABI rules, `blood_last_trap_code()` firewall, and reversible Python/Node bridges.
+- [references/verification-and-auditing.md](references/verification-and-auditing.md) — 3-tier parity checks, held-out replay, `pkg/verify`, interleaved CI, and every-run caps.
+- [scripts/interleave_bench.py](scripts/interleave_bench.py) — Zero-dependency Python 3 AB/BA benchmark harness.
+
+### Upstream References
+
+- [anomalyco/blood](https://github.com/anomalyco/blood) — Canonical Blood compiler and standard library (tested against `0.0.26`; offline CLI guides: `blood guide ffi`, `blood guide perf`, `blood guide testing`, `blood guide packages`, `blood guide traps`, `blood guide std`).
+- [Blood Verification Library (`pkg/verify`)](https://github.com/anomalyco/blood/blob/dev/pkg/verify/README.md) — Property-based, differential, and mutation testing engines.
+- [anomalyco/blood-benchmarks](https://github.com/anomalyco/blood-benchmarks) — Upstream reproducible Blood benchmark suite and methodology.
+- [EL4CTEO/fast-anything](https://github.com/EL4CTEO/fast-anything) — Original Rust-targeted Fast Anything workflow that inspired this Blood adaptation.
